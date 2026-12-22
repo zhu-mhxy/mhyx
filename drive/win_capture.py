@@ -269,6 +269,59 @@ def find_window(keyword="梦幻西游", index=0) -> Tuple[int, str]:
     return wins[index]
 
 
+def _get_window_pid(hwnd) -> int:
+    """取窗口所属进程 PID；失败返回 0。"""
+    try:
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+    except Exception:
+        return 0
+
+
+def list_all_windows(include_self=True) -> List[Tuple[int, str, str]]:
+    """枚举当前所有可见顶层窗口，返回 [(hwnd, title, exe), ...]。
+
+    供 UI「窗口选择弹窗」列出所有应用窗口，由使用者手动点选绑定，
+    彻底避免按标题关键字模糊匹配造成的误识别（如文件夹名含"梦幻西游"）。
+
+    与 find_windows 的区别：
+    - find_windows：按标题关键字过滤 + 进程黑名单，用于自动查找；
+    - list_all_windows：不过滤关键字，列出所有可见顶层窗口供人工选择。
+
+    过滤规则：仅要求可见 + 标题非空 + 非纯工具窗(TOOLWINDOW)；
+    include_self=False 时可排除调用方自身进程（避免选中工具面板自身）。
+
+    :param include_self: 是否包含当前进程自身的窗口，默认 True；
+                         传 False 时按 PID 精确排除本程序，避免误绑工具面板自身
+    :return: [(hwnd, title, exe), ...]，exe 为小写进程名
+    """
+    self_pid = os.getpid() if not include_self else -1
+    results = []
+    for hwnd in _enum_windows():
+        if not _user32.IsWindowVisible(hwnd):
+            continue
+        title = _get_title(hwnd)
+        if not title:
+            continue
+        exstyle = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if (exstyle & WS_EX_TOOLWINDOW) and not (exstyle & WS_EX_APPWINDOW):
+            continue
+        if _get_window_pid(hwnd) == self_pid:
+            continue
+        exe = _get_process_exe(hwnd)
+        results.append((hwnd, title, exe))
+    return results
+
+
+def is_window_alive(hwnd) -> bool:
+    """校验窗口句柄是否仍然有效（IsWindow），用于绑定后失效检测。"""
+    try:
+        return bool(_user32.IsWindow(HWND(hwnd)))
+    except Exception:
+        return False
+
+
 # ── 坐标 ─────────────────────────────────────────────────────────
 def get_window_rect(hwnd) -> Tuple[int, int, int, int]:
     """窗口矩形 (left, top, right, bottom)，屏幕物理像素。"""

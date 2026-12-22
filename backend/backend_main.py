@@ -47,11 +47,12 @@ BAOBAO_DICT = {
 class Backend:
     """后台业务主控类：模型加载 + 任务分发。"""
 
-    def __init__(self, log_queue=None, cmd_queue=None, stop_event=None):
+    def __init__(self, log_queue=None, cmd_queue=None, stop_event=None, bound_hwnd=0):
         # ══ 全局变量：全部集中放在这里 ══════════════════════════════
         self.log_queue = log_queue      # 进程管道：本进程 -> UI Console
         self.cmd_queue = cmd_queue      # 进程管道：UI -> 本进程（如"结束任务"）
         self.stop_event = stop_event    # 停止事件 multiprocessing.Event
+        self.bound_hwnd = int(bound_hwnd or 0)  # UI 手动点选绑定的窗口句柄（优先于标题查找）
 
         # 模型实例与加载状态
         self.models = {"code": None, "mouse": None, "ocr": None}
@@ -225,11 +226,23 @@ class Backend:
     #  业务通用小工具（窗口 / 截图 / OCR / YOLO 检测）
     # ═══════════════════════════════════════════════════════════════
     def _get_window(self):
-        """取当前游戏窗口 (wid, box)，并刷新 self.game_windows 缓存。"""
-        from drive.win_capture import find_game_windows
+        """取当前游戏窗口 (wid, box)，并刷新 self.game_windows 缓存。
+
+        优先使用 UI 手动点选绑定的 bound_hwnd（不受窗口标题变化影响）；
+        句柄失效或未绑定时，回退到按标题关键字查找（兼容旧流程）。
+        """
+        from drive.win_capture import find_game_windows, get_window_rect, is_window_alive
+
+        # 1) 已绑定窗口且句柄仍有效：直接用该句柄的矩形，彻底绕开标题匹配
+        if self.bound_hwnd and is_window_alive(self.bound_hwnd):
+            self.game_windows = {0: get_window_rect(self.bound_hwnd)}
+            self.window_id = 0
+            return self.window_id, self.game_windows[0]
+
+        # 2) 未绑定 / 句柄已失效：回退标题查找
         wins = find_game_windows()
         if not wins:
-            raise RuntimeError("未找到【梦幻西游】窗口")
+            raise RuntimeError("未找到【梦幻西游】窗口（绑定的窗口已关闭，且标题查找无结果）")
         self.game_windows = wins
         if self.window_id not in wins:
             self.window_id = sorted(wins)[0]
@@ -407,7 +420,7 @@ class Backend:
 # ═══════════════════════════════════════════════════════════════════
 #  子进程入口（模块级函数，Windows spawn 下才能被 pickle）
 # ═══════════════════════════════════════════════════════════════════
-def backend_entry(task, log_queue, cmd_queue=None, stop_event=None):
+def backend_entry(task, log_queue, cmd_queue=None, stop_event=None, bound_hwnd=0):
     """UI 开启的子进程调用的入口。
 
     流程: 实例化 Backend（内部自动 init_model 加载三模型并经管道回报）
@@ -417,8 +430,10 @@ def backend_entry(task, log_queue, cmd_queue=None, stop_event=None):
     :param log_queue:   日志管道（子进程 -> UI）
     :param cmd_queue:   指令管道（UI -> 子进程）
     :param stop_event:  停止事件
+    :param bound_hwnd:  UI 手动点选绑定的游戏窗口句柄，0 表示未绑定
     """
-    backend = Backend(log_queue=log_queue, cmd_queue=cmd_queue, stop_event=stop_event)
+    backend = Backend(log_queue=log_queue, cmd_queue=cmd_queue, stop_event=stop_event,
+                      bound_hwnd=bound_hwnd)
     backend.main(task)
     return backend
 

@@ -19,11 +19,23 @@ UI 主控类（PyQt5 版，class 形式重构）
     D:/python/python.exe UI/ui_main.py
 """
 import multiprocessing
+import os
 import queue as pyqueue
 import sys
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path
+
+# ── Qt 平台插件路径：必须在 import PyQt5 之前设置，否则报
+#    "This application failed to start because no Qt platform plugin could be initialized" ──
+# 从 PyQt5 安装目录自动定位 plugins/platforms，兼容任意 venv/解释器位置
+try:
+    import PyQt5 as _pyqt5_pkg
+    _qt_plugins = Path(_pyqt5_pkg.__file__).resolve().parent / "Qt5" / "plugins" / "platforms"
+    if _qt_plugins.is_dir():
+        os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", str(_qt_plugins))
+except Exception:
+    pass  # 插件路径自动定位失败时交给 Qt 默认机制处理
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QTextCursor
@@ -93,6 +105,8 @@ class UI(QMainWindow):
         self.task = None                        # 当前选中的任务名
         self.game_windows = {}                  # find_game_windows() 结果
         self.window_ready = False               # 初始化是否完成
+        self.bound_hwnd = 0                     # 手动点选绑定的游戏窗口句柄（0=未绑定）
+        self.bound_title = ""                   # 绑定窗口的标题（仅用于界面显示）
 
         # ── UI 组件引用 ──
         self.console = None
@@ -103,6 +117,9 @@ class UI(QMainWindow):
         self.time_label = None
         self._log_timer = None
         self._clock_timer = None
+
+        # ── 子窗口引用（懒加载）──
+        self.zbb_window = None                  # 抓宝宝任务面板
 
         # 只做一件事：把界面画出来
         self._build_ui()
@@ -163,9 +180,10 @@ class UI(QMainWindow):
         layout.addSpacing(4)
 
         # ── 任务按钮（默认禁用，初始化成功后解禁）──
+        # 抓宝宝走独立面板，不依赖主窗口初始化，默认即可用
         for name in self.TASK_BUTTONS:
             btn = self._make_button(name, lambda _=False, n=name: self.select_task(n))
-            btn.setEnabled(False)
+            btn.setEnabled(name == "抓宝宝")
             layout.addWidget(btn)
 
         layout.addSpacing(8)
@@ -249,30 +267,40 @@ class UI(QMainWindow):
     #  1) 初始化：查找梦幻西游窗口，成功则解禁任务按钮
     # ═══════════════════════════════════════════════════════════════
     def init(self):
-        """查找【梦幻西游窗口】，成功则把任务按钮取消禁用。"""
-        self.write_log("🔍 正在查找【梦幻西游】窗口 ...", "accent")
-        self._set_status("查找中…", "#b45309")
+        """弹出窗口列表，由使用者手动点选游戏窗口完成绑定（不再按标题匹配）。
+
+        选中后记录 bound_hwnd / bound_title，并构造兼容的 game_windows 缓存；
+        任务按钮据此解禁。取消点选则保持未绑定状态。
+        """
+        self.write_log("🪟 请在弹窗中点选要绑定的游戏窗口 ...", "accent")
         try:
-            from drive.win_capture import find_game_windows
-            wins = find_game_windows()
+            from UI.ui_window_picker import pick_window
+            selected = pick_window(self)
         except Exception as exc:
-            self.write_log(f"❌ 查找窗口失败: {exc}", "error")
+            self.write_log(f"❌ 打开窗口选择弹窗失败: {exc}", "error")
             self.window_ready = False
             self._set_task_buttons(False)
-            self._set_status("查找失败", "#dc2626")
+            self._set_status("选择失败", "#dc2626")
             return False
 
-        self.game_windows = wins
-        if not wins:
-            self.write_log("❌ 未找到【梦幻西游】窗口，请先打开游戏再点【初始化】", "error")
+        if not selected:
+            self.write_log("⚠️ 已取消窗口选择，未绑定任何窗口", "warning")
             self.window_ready = False
             self._set_task_buttons(False)
-            self._set_status("未找到窗口", "#dc2626")
+            self._set_status("未绑定窗口", "#b45309")
             return False
 
-        self.write_log(f"✅ 找到 {len(wins)} 个窗口：", "success")
-        for wid, box in wins.items():
-            self.write_log(f"    id={wid}  box={box}", "info")
+        hwnd, title, exe = selected
+        self.bound_hwnd = int(hwnd)
+        self.bound_title = title or ""
+        # 构造与 find_game_windows 兼容的缓存：{id: box}，绑定窗口用 id=0
+        try:
+            from drive.win_capture import get_window_rect
+            self.game_windows = {0: get_window_rect(self.bound_hwnd)}
+        except Exception:
+            self.game_windows = {}
+
+        self.write_log(f"✅ 已绑定窗口：{self.bound_title} ( hwnd=0x{self.bound_hwnd:X}, 进程={exe} )", "success")
         self.window_ready = True
         self._set_task_buttons(True)
         self.write_log("🔓 任务按钮已解锁，请选择任务后点【开始任务】", "success")
@@ -280,16 +308,25 @@ class UI(QMainWindow):
         return True
 
     def _set_task_buttons(self, enabled):
-        """统一启用/禁用任务按钮。"""
+        """统一启用/禁用任务按钮。
+
+        抓宝宝走独立任务面板（面板内有自己的初始化/开始/结束），
+        不依赖主窗口的游戏窗口查找结果，故始终可用。
+        """
         for name in self.TASK_BUTTONS:
             if name in self.btn_map:
-                self.btn_map[name].setEnabled(bool(enabled))
+                # 抓宝宝解耦：点击即弹窗，不受主窗口初始化状态限制
+                self.btn_map[name].setEnabled(True if name == "抓宝宝" else bool(enabled))
 
     # ═══════════════════════════════════════════════════════════════
     #  2) 任务按钮：赋值 self.task
     # ═══════════════════════════════════════════════════════════════
     def select_task(self, name):
-        """给全局变量 self.task 赋值，并把选中态高亮。"""
+        """任务按钮响应：抓宝宝弹出独立任务面板，其余任务选中高亮。"""
+        if name == "抓宝宝":
+            self._open_zbb_window()
+            return
+
         self.task = name
         self.write_log(f"✅ 已选择任务：{name}", "accent")
         for btn_name, btn in self.btn_map.items():
@@ -299,6 +336,19 @@ class UI(QMainWindow):
                 btn.setStyleSheet("background:#2563eb; color:#ffffff; font-weight:bold;")
             else:
                 btn.setStyleSheet("")
+
+    # ═══════════════════════════════════════════════════════════════
+    #  2b) 抓宝宝：弹出独立任务面板
+    # ═══════════════════════════════════════════════════════════════
+    def _open_zbb_window(self):
+        """点击【抓宝宝】弹出任务面板；子窗口复用本窗口的进程管道。"""
+        if self.zbb_window is None:
+            from UI.ui_zhuabaobao import ZhuaBaoBaoWindow
+            self.zbb_window = ZhuaBaoBaoWindow(self)
+        self.zbb_window.show()
+        self.zbb_window.raise_()
+        self.zbb_window.activateWindow()
+        self.write_log("🪟 已打开【抓宝宝】任务面板", "accent")
 
     # ═══════════════════════════════════════════════════════════════
     #  3) 开始任务：开启新进程调用后端业务
@@ -327,7 +377,7 @@ class UI(QMainWindow):
 
         proc = self._ctx.Process(
             target=backend_entry,
-            args=(self.task, self.log_queue, self.cmd_queue, self.stop_event),
+            args=(self.task, self.log_queue, self.cmd_queue, self.stop_event, self.bound_hwnd),
             daemon=True,
         )
         proc.start()
